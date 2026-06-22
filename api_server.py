@@ -35,7 +35,9 @@ if str(CURRENT_DIR) not in sys.path:
 # ---------------------------------------------------------
 # Existing project imports
 # ---------------------------------------------------------
-from docx_stdio import CommandDispatcher
+from dataProcess.build import build_document
+from dataProcess.docx_stdio import CommandDispatcher
+from dataProcess.parse import parse_document
 from api_xml_server import bind_shared as bind_xml_shared, router as docx_xml_router
 
 
@@ -414,6 +416,22 @@ class ExportCurrentDocumentRequest(BaseModel):
     request_id: Optional[str] = None
 
 
+class ParseStructureRequest(BaseModel):
+    file_path: str
+    output_path: Optional[str] = None
+    export_media_dir: Optional[str] = None
+    request_id: Optional[str] = None
+
+
+class BuildFromStructureRequest(BaseModel):
+    json_path: Optional[str] = None
+    layout: Optional[Dict[str, Any]] = None
+    output_path: Optional[str] = None
+    mode: str = "auto"
+    source_path: Optional[str] = None
+    request_id: Optional[str] = None
+
+
 class TaskStartRequest(BaseModel):
     action: str
     payload: Dict[str, Any] = Field(default_factory=dict)
@@ -563,6 +581,70 @@ def _run_export_current_document(req: ExportCurrentDocumentRequest) -> Dict[str,
     return ret
 
 
+def _run_parse_structure(req: ParseStructureRequest) -> Dict[str, Any]:
+    file_path = _abs_path(req.file_path)
+    if not _exists(file_path):
+        raise _http_error(f"docx file not found: {file_path}")
+    path_obj = Path(file_path)
+    if path_obj.suffix.lower() != ".docx":
+        raise _http_error("parse structure currently supports only .docx")
+
+    output_path = Path(_abs_path(req.output_path)) if req.output_path else path_obj.with_suffix(".json")
+    export_media_dir = (
+        Path(_abs_path(req.export_media_dir))
+        if req.export_media_dir
+        else output_path.with_name(f"{output_path.stem}_assets")
+    )
+    _ensure_parent_dir(str(output_path))
+    export_media_dir.mkdir(parents=True, exist_ok=True)
+
+    layout = parse_document(path_obj, export_media_dir=export_media_dir)
+    output_path.write_text(json.dumps(layout, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "id": req.request_id or uuid.uuid4().hex,
+        "ok": True,
+        "result": {
+            "file_path": str(path_obj),
+            "json_path": str(output_path),
+            "export_media_dir": str(export_media_dir),
+            "document_stats": layout.get("document_stats"),
+            "feature_flags": (layout.get("capabilities") or {}).get("detected_feature_flags", []),
+            "download_path": f"/api/docx/download?path={output_path.as_posix()}",
+        },
+    }
+
+
+def _run_build_from_structure(req: BuildFromStructureRequest) -> Dict[str, Any]:
+    layout = req.layout
+    json_path: Optional[Path] = None
+    if layout is None:
+        if not req.json_path:
+            raise _http_error("json_path or layout is required")
+        resolved_json = _abs_path(req.json_path)
+        if not _exists(resolved_json):
+            raise _http_error(f"json file not found: {resolved_json}")
+        json_path = Path(resolved_json)
+        layout = _read_json_file(json_path)
+
+    if req.output_path:
+        output_path = Path(_abs_path(req.output_path))
+    elif json_path is not None:
+        output_path = json_path.with_name(f"{json_path.stem}_rebuild.docx")
+    else:
+        output_path = _safe_exports_dir() / f"docx_build_{uuid.uuid4().hex[:8]}.docx"
+    _ensure_parent_dir(str(output_path))
+
+    result = build_document(layout, output_path, req.mode, _abs_path(req.source_path) if req.source_path else None)
+    return {
+        "id": req.request_id or uuid.uuid4().hex,
+        "ok": True,
+        "result": {
+            **result,
+            "download_path": f"/api/docx/download?path={output_path.as_posix()}",
+        },
+    }
+
+
 # ---------------------------------------------------------
 # task runners
 # ---------------------------------------------------------
@@ -597,6 +679,20 @@ def _run_task_action(action: str, payload: Dict[str, Any], cancel_event: threadi
         _set_task_progress(90, "Document exported")
         return result
 
+    if action == "parseStructure":
+        _set_task_progress(20, "Parsing document structure")
+        req = ParseStructureRequest(**payload)
+        result = _run_parse_structure(req)
+        _set_task_progress(90, "Document structure parsed")
+        return result
+
+    if action == "buildFromStructure":
+        _set_task_progress(20, "Building document from structure")
+        req = BuildFromStructureRequest(**payload)
+        result = _run_build_from_structure(req)
+        _set_task_progress(90, "Document built from structure")
+        return result
+
     raise _http_error(f"unsupported task action: {action}")
 
 
@@ -624,10 +720,18 @@ def _task_worker(task_id: str, action: str, payload: Dict[str, Any], cancel_even
 
 
 def _start_task(action: str, payload: Dict[str, Any]) -> str:
+    supported_actions = {
+        "openDocument",
+        "replaceText",
+        "saveDocument",
+        "exportDocument",
+        "parseStructure",
+        "buildFromStructure",
+    }
     with TASK_LOCK:
         if TASK_STATE.get("status") in {"running", "cancel_requested"}:
             raise _http_error("task already running", status_code=409)
-        if action not in {"openDocument", "replaceText", "saveDocument", "exportDocument"}:
+        if action not in supported_actions:
             raise _http_error(f"unsupported task action: {action}")
         task_id = str(uuid.uuid4())
         cancel_event = threading.Event()
@@ -672,6 +776,8 @@ def root():
             "GET /api/docx/current/stats",
             "GET /api/docx/current/full-text",
             "POST /api/docx/export-current",
+            "POST /api/docx/parse-structure",
+            "POST /api/docx/build-from-structure",
             "GET /api/docx/download",
             "POST /api/docx/command",
             "POST /api/docx/replace-text",
@@ -833,6 +939,26 @@ async def api_docx_export_current(req: ExportCurrentDocumentRequest):
         raise HTTPException(status_code=500, detail={"message": "export current document failed", "error": str(e), "traceback": traceback.format_exc()})
 
 
+@app.post("/api/docx/parse-structure")
+async def api_docx_parse_structure(req: ParseStructureRequest):
+    try:
+        return await run_in_threadpool(_run_parse_structure, req)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail={"message": "parse structure failed", "error": str(e), "traceback": traceback.format_exc()})
+
+
+@app.post("/api/docx/build-from-structure")
+async def api_docx_build_from_structure(req: BuildFromStructureRequest):
+    try:
+        return await run_in_threadpool(_run_build_from_structure, req)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail={"message": "build from structure failed", "error": str(e), "traceback": traceback.format_exc()})
+
+
 @app.get("/api/docx/download")
 def api_docx_download(path: str):
     abs_path = _abs_path(path)
@@ -976,12 +1102,12 @@ if __name__ == "__main__":
 
     host = os.getenv(
         "DOCXSTUDIO_API_HOST",
-        str(_get_config_value(config, "api_host", "host", default="0.0.0.0")),
+        str(_get_config_value(config, "api_host", "host", "hostIP", default="0.0.0.0")),
     )
     port = int(
         os.getenv(
             "DOCXSTUDIO_API_PORT",
-            str(_get_config_value(config, "api_port", "port", default="7028")),
+            str(_get_config_value(config, "api_port", "port", "hostPort", default="7028")),
         )
     )
 
