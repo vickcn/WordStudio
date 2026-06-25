@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import posixpath
 import zipfile
@@ -57,6 +58,34 @@ def qn(prefix: str, tag: str) -> str:
 
 def xml_to_string(node: Any) -> str:
     return ET.tostring(node, encoding="unicode")
+
+
+def first_child(node: Any, path: str) -> Any | None:
+    return node.find(path, NS)
+
+
+def child_text(node: Any, path: str) -> str | None:
+    child = first_child(node, path)
+    return child.text if child is not None else None
+
+
+def on_off_value(node: Any, path: str) -> bool | None:
+    child = first_child(node, path)
+    if child is None:
+        return None
+    value = child.get(qn("w", "val"))
+    return value not in {"0", "false", "False"}
+
+
+def paragraph_properties_xml(paragraph: Any) -> str | None:
+    p_pr = paragraph._p.pPr
+    if p_pr is None:
+        return None
+    cloned = copy.deepcopy(p_pr)
+    sect_pr = cloned.find(qn("w", "sectPr"))
+    if sect_pr is not None:
+        cloned.remove(sect_pr)
+    return xml_to_string(cloned)
 
 
 def resolve_ml_home_display_path(path: str) -> str:
@@ -134,9 +163,75 @@ def parse_story_paragraphs(paragraphs: list[Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for idx, paragraph in enumerate(paragraphs):
         payload = paragraph_to_dict(paragraph, idx)
-        payload["runs"] = [run_to_dict(run, r_idx) for r_idx, run in enumerate(paragraph.runs)]
+        p_pr_xml = paragraph_properties_xml(paragraph)
+        if p_pr_xml:
+            payload["paragraph_properties_xml"] = p_pr_xml
+        payload["runs"] = parse_paragraph_runs(paragraph)
         items.append(payload)
     return items
+
+
+def get_section_columns_count(sections: list[dict[str, Any]], section_index: int) -> int | None:
+    if 0 <= section_index < len(sections):
+        return sections[section_index].get("columns", {}).get("count")
+    return None
+
+
+def parse_rfonts(r_pr: Any | None) -> dict[str, str]:
+    if r_pr is None:
+        return {}
+    r_fonts = r_pr.find(qn("w", "rFonts"))
+    if r_fonts is None:
+        return {}
+    result: dict[str, str] = {}
+    for attr in ("ascii", "eastAsia", "hAnsi", "cs", "hint", "asciiTheme", "eastAsiaTheme", "hAnsiTheme", "cstheme"):
+        value = r_fonts.get(qn("w", attr))
+        if value is not None:
+            result[attr] = value
+    return result
+
+
+def parse_run_node(run_node: Any, index: int, hyperlink_id: str | None = None) -> dict[str, Any]:
+    r_pr = run_node.find(qn("w", "rPr"))
+    color = first_child(r_pr, qn("w", "color")) if r_pr is not None else None
+    size = first_child(r_pr, qn("w", "sz")) if r_pr is not None else None
+    size_cs = first_child(r_pr, qn("w", "szCs")) if r_pr is not None else None
+    style = first_child(r_pr, qn("w", "rStyle")) if r_pr is not None else None
+    underline = first_child(r_pr, qn("w", "u")) if r_pr is not None else None
+    vert_align = first_child(r_pr, qn("w", "vertAlign")) if r_pr is not None else None
+    payload: dict[str, Any] = {
+        "index": index,
+        "text": "".join(t.text or "" for t in run_node.findall(".//w:t", NS)),
+        "bold": on_off_value(run_node, "w:rPr/w:b"),
+        "italic": on_off_value(run_node, "w:rPr/w:i"),
+        "underline": None if underline is None else underline.get(qn("w", "val"), "single"),
+        "style": style.get(qn("w", "val")) if style is not None else None,
+        "font_name": None,
+        "font_size": None,
+        "font_color_rgb": color.get(qn("w", "val")) if color is not None else None,
+        "font_size_half_points": int(size.get(qn("w", "val"))) if size is not None else None,
+        "font_size_cs_half_points": int(size_cs.get(qn("w", "val"))) if size_cs is not None else None,
+        "font_names": parse_rfonts(r_pr),
+        "vertical_align": vert_align.get(qn("w", "val")) if vert_align is not None else None,
+    }
+    if r_pr is not None:
+        payload["run_properties_xml"] = xml_to_string(r_pr)
+    if hyperlink_id:
+        payload["hyperlink_id"] = hyperlink_id
+    return payload
+
+
+def parse_paragraph_runs(paragraph: Any) -> list[dict[str, Any]]:
+    runs: list[dict[str, Any]] = []
+    for child in paragraph._p:
+        if child.tag == qn("w", "r"):
+            runs.append(parse_run_node(child, len(runs)))
+            continue
+        if child.tag == qn("w", "hyperlink"):
+            hyperlink_id = child.get(qn("r", "id"))
+            for run_node in child.findall("w:r", NS):
+                runs.append(parse_run_node(run_node, len(runs), hyperlink_id))
+    return runs
 
 
 def classify_drawing(node: Any) -> str:
@@ -222,6 +317,7 @@ def parse_paragraph(
     paragraph: Any,
     paragraph_index: int,
     section_index: int,
+    sections: list[dict[str, Any]],
     document_part: str,
     rels: dict[str, dict[str, str | None]],
     zf: zipfile.ZipFile,
@@ -230,15 +326,19 @@ def parse_paragraph(
     exported_index: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     payload = paragraph_to_dict(paragraph, paragraph_index)
+    p_pr_xml = paragraph_properties_xml(paragraph)
     payload.update(
         {
             "type": "paragraph",
             "paragraph_index": paragraph_index,
             "section_index": section_index,
-            "runs": [run_to_dict(run, run_index) for run_index, run in enumerate(paragraph.runs)],
+            "section_columns_count": get_section_columns_count(sections, section_index),
+            "runs": parse_paragraph_runs(paragraph),
             "tab_stops": parse_tab_stops(paragraph),
         }
     )
+    if p_pr_xml:
+        payload["paragraph_properties_xml"] = p_pr_xml
     inline_objects = parse_inline_objects(
         paragraph,
         paragraph_index,
@@ -255,10 +355,16 @@ def parse_paragraph(
     if sect_pr is not None:
         payload["section_break_after"] = True
         payload["section_break_xml"] = xml_to_string(sect_pr)
+        payload["section_columns_count_after"] = get_section_columns_count(sections, section_index + 1)
     return payload
 
 
-def parse_table(table: Any, table_index: int, section_index: int) -> dict[str, Any]:
+def parse_table(
+    table: Any,
+    table_index: int,
+    section_index: int,
+    sections: list[dict[str, Any]],
+) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for row_index, row in enumerate(table.rows):
         cells: list[dict[str, Any]] = []
@@ -268,7 +374,8 @@ def parse_table(table: Any, table_index: int, section_index: int) -> dict[str, A
                 cell_paragraphs.append(
                     {
                         **paragraph_to_dict(paragraph, paragraph_index),
-                        "runs": [run_to_dict(run, run_index) for run_index, run in enumerate(paragraph.runs)],
+                        "paragraph_properties_xml": paragraph_properties_xml(paragraph),
+                        "runs": parse_paragraph_runs(paragraph),
                     }
                 )
             cells.append(
@@ -284,6 +391,7 @@ def parse_table(table: Any, table_index: int, section_index: int) -> dict[str, A
         "type": "table",
         "table_index": table_index,
         "section_index": section_index,
+        "section_columns_count": get_section_columns_count(sections, section_index),
         "style": safe_style_name(table.style),
         "row_count": len(table.rows),
         "col_count": len(table.columns) if table.rows else 0,
@@ -338,6 +446,7 @@ def parse_document(doc_path: Path, export_media_dir: Path | None = None) -> dict
                     obj,
                     paragraph_index,
                     section_index,
+                    sections,
                     document_part,
                     rels,
                     zf,
@@ -355,7 +464,7 @@ def parse_document(doc_path: Path, export_media_dir: Path | None = None) -> dict
                     section_index += 1
                 continue
 
-            block = parse_table(obj, table_index, section_index)
+            block = parse_table(obj, table_index, section_index, sections)
             block["block_index"] = block_index
             blocks.append(block)
             table_index += 1

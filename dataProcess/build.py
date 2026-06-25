@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any, Optional
 
 from docx import Document
 from docx.enum.section import WD_SECTION
-from docx.oxml import OxmlElement
+from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.shared import Emu, Inches, RGBColor
 
@@ -94,6 +95,10 @@ def apply_section(section: Any, spec: dict[str, Any]) -> None:
 
 
 def apply_run_style(run: Any, run_spec: dict[str, Any]) -> None:
+    if run_spec.get("run_properties_xml"):
+        apply_run_properties_xml(run, str(run_spec["run_properties_xml"]))
+        return
+
     run.bold = run_spec.get("bold")
     run.italic = run_spec.get("italic")
     run.underline = run_spec.get("underline")
@@ -106,6 +111,17 @@ def apply_run_style(run: Any, run_spec: dict[str, Any]) -> None:
     color = run_spec.get("font_color_rgb")
     if color:
         font.color.rgb = RGBColor.from_string(str(color).strip().lstrip("#").upper())
+
+
+def apply_run_properties_xml(run: Any, r_pr_xml: str) -> None:
+    try:
+        r_pr = parse_xml(r_pr_xml)
+    except Exception:
+        return
+    existing = run._r.rPr
+    if existing is not None:
+        run._r.remove(existing)
+    run._r.insert(0, r_pr)
 
 
 def apply_tab_stops(paragraph: Any, spec: dict[str, Any]) -> None:
@@ -130,6 +146,7 @@ def apply_tab_stops(paragraph: Any, spec: dict[str, Any]) -> None:
 
 
 def apply_paragraph_format(paragraph: Any, spec: dict[str, Any]) -> None:
+    apply_paragraph_properties_xml(paragraph, spec.get("paragraph_properties_xml"))
     if spec.get("style"):
         try:
             paragraph.style = spec["style"]
@@ -142,6 +159,19 @@ def apply_paragraph_format(paragraph: Any, spec: dict[str, Any]) -> None:
         if value is not None:
             setattr(fmt, key, Emu(int(value)))
     apply_tab_stops(paragraph, spec)
+
+
+def apply_paragraph_properties_xml(paragraph: Any, p_pr_xml: Any) -> None:
+    if not p_pr_xml:
+        return
+    try:
+        p_pr = parse_xml(str(p_pr_xml))
+    except Exception:
+        return
+    existing = paragraph._p.pPr
+    if existing is not None:
+        paragraph._p.remove(existing)
+    paragraph._p.insert(0, p_pr)
 
 
 def resolve_picture_path(inline_object: dict[str, Any]) -> Optional[Path]:
@@ -180,7 +210,8 @@ def append_inline_objects(paragraph: Any, spec: dict[str, Any], warnings: list[s
 def apply_paragraph_content(paragraph: Any, spec: dict[str, Any], warnings: list[str]) -> None:
     clear_paragraph_runs(paragraph)
     runs = spec.get("runs") or []
-    if runs:
+    runs_text = "".join(str(run_spec.get("text", "")) for run_spec in runs)
+    if runs and runs_text == str(spec.get("text", "")):
         for run_spec in runs:
             run = paragraph.add_run(str(run_spec.get("text", "")))
             apply_run_style(run, run_spec)
@@ -243,8 +274,42 @@ def clear_body(document: Document) -> None:
             body.remove(child)
 
 
-def build_from_scratch(layout: dict[str, Any], output_path: Path) -> dict[str, Any]:
-    document = Document()
+def remove_paragraph(paragraph: Any) -> None:
+    p = paragraph._element
+    parent = p.getparent()
+    if parent is not None:
+        parent.remove(p)
+
+
+def get_or_add_paragraph_for_block(document: Document) -> Any:
+    if document.paragraphs:
+        last = document.paragraphs[-1]
+        if not last.text and len(last.runs) == 0:
+            return last
+    return document.add_paragraph("")
+
+
+def normalize_section_break_paragraph(content_paragraph: Any, break_paragraph: Any) -> None:
+    break_ppr = break_paragraph._p.pPr
+    if break_ppr is None:
+        return
+    sect_pr = break_ppr.find(qn("w:sectPr"))
+    if sect_pr is None:
+        return
+    content_ppr = content_paragraph._p.get_or_add_pPr()
+    existing = content_ppr.find(qn("w:sectPr"))
+    if existing is not None:
+        content_ppr.remove(existing)
+    content_ppr.append(copy.deepcopy(sect_pr))
+    remove_paragraph(break_paragraph)
+
+
+def build_from_scratch(
+    layout: dict[str, Any],
+    output_path: Path,
+    template_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    document = Document(str(template_path)) if template_path is not None else Document()
     clear_body(document)
     warnings: list[str] = []
     sections = layout.get("sections") or []
@@ -253,16 +318,19 @@ def build_from_scratch(layout: dict[str, Any], output_path: Path) -> dict[str, A
     next_section_index = 1
 
     for block in layout.get("blocks", []) or []:
+        current_paragraph = None
         if block.get("type") == "table":
             build_table(document, block, warnings)
         else:
-            paragraph = document.add_paragraph("")
-            apply_paragraph_format(paragraph, block)
-            apply_paragraph_content(paragraph, block, warnings)
+            current_paragraph = document.add_paragraph("")
+            apply_paragraph_format(current_paragraph, block)
+            apply_paragraph_content(current_paragraph, block, warnings)
 
         if block.get("section_break_after") and next_section_index < len(sections):
             new_section = document.add_section(section_start_from_name(sections[next_section_index].get("start_type")))
             apply_section(new_section, sections[next_section_index])
+            if current_paragraph is not None and document.paragraphs:
+                normalize_section_break_paragraph(current_paragraph, document.paragraphs[-1])
             next_section_index += 1
 
     for section_spec, section in zip(sections, document.sections):
@@ -276,6 +344,7 @@ def build_from_scratch(layout: dict[str, Any], output_path: Path) -> dict[str, A
         "ok": True,
         "mode": "rebuild",
         "output_path": str(output_path),
+        "template_path": str(template_path) if template_path else None,
         "warnings": warnings,
         "paragraph_count": len(document.paragraphs),
         "table_count": len(document.tables),
@@ -379,7 +448,7 @@ def build_document(layout: dict[str, Any], output_path: Path, mode: str, source_
             raise FileNotFoundError("update_existing mode requires source_file_path")
         return update_existing(layout, source_path, output_path)
     if mode == "rebuild":
-        return build_from_scratch(layout, output_path)
+        return build_from_scratch(layout, output_path, source_path)
     if source_path is not None:
         return update_existing(layout, source_path, output_path)
     return build_from_scratch(layout, output_path)

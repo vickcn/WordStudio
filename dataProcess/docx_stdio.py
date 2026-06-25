@@ -174,11 +174,19 @@ def iter_block_items(parent: DocumentObject):
             yield ("table", Table(child, parent))
 
 
+def paragraph_full_text(p: Paragraph) -> str:
+    texts: List[str] = []
+    for node in p._p.iter():
+        if node.tag == qn("w:t") and node.text:
+            texts.append(node.text)
+    return "".join(texts)
+
+
 def paragraph_to_dict(p: Paragraph, index: int) -> Dict[str, Any]:
     fmt = p.paragraph_format
     return {
         "index": index,
-        "text": p.text,
+        "text": paragraph_full_text(p),
         "style": safe_style_name(p.style),
         "alignment": getattr(p.alignment, "name", None) if p.alignment is not None else None,
         "run_count": len(p.runs),
