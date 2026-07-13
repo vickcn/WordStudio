@@ -124,6 +124,10 @@ def parse_length(value: Any, unit: str = "pt"):
 def para_alignment_from_name(name: Optional[str]):
     if name is None:
         return None
+    aliases = {
+        "start": "left",
+        "end": "right",
+    }
     mapping = {
         "left": WD_ALIGN_PARAGRAPH.LEFT,
         "center": WD_ALIGN_PARAGRAPH.CENTER,
@@ -131,7 +135,7 @@ def para_alignment_from_name(name: Optional[str]):
         "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
         "distribute": WD_ALIGN_PARAGRAPH.DISTRIBUTE,
     }
-    key = str(name).strip().lower()
+    key = aliases.get(str(name).strip().lower(), str(name).strip().lower())
     if key not in mapping:
         raise ValueError(f"不支援的 alignment: {name}")
     return mapping[key]
@@ -161,6 +165,33 @@ def safe_style_name(style_obj) -> Optional[str]:
         return None
 
 
+def normalize_alignment_name(name: Optional[str]) -> Optional[str]:
+    if name is None:
+        return None
+    key = str(name).strip().lower()
+    if key == "start":
+        return "left"
+    if key == "end":
+        return "right"
+    return key
+
+
+def safe_paragraph_alignment_name(paragraph: Paragraph) -> Optional[str]:
+    try:
+        alignment = paragraph.alignment
+    except ValueError:
+        alignment = None
+    if alignment is not None:
+        return normalize_alignment_name(getattr(alignment, "name", None))
+    p_pr = paragraph._p.pPr
+    if p_pr is None:
+        return None
+    jc = p_pr.find(qn("w:jc"))
+    if jc is None:
+        return None
+    return normalize_alignment_name(jc.get(qn("w:val")))
+
+
 # ============================================================
 # 區塊 / 段落 / run 工具
 # ============================================================
@@ -188,7 +219,7 @@ def paragraph_to_dict(p: Paragraph, index: int) -> Dict[str, Any]:
         "index": index,
         "text": paragraph_full_text(p),
         "style": safe_style_name(p.style),
-        "alignment": getattr(p.alignment, "name", None) if p.alignment is not None else None,
+        "alignment": safe_paragraph_alignment_name(p),
         "run_count": len(p.runs),
         "space_before": int(fmt.space_before) if fmt.space_before is not None else None,
         "space_after": int(fmt.space_after) if fmt.space_after is not None else None,
@@ -825,10 +856,10 @@ class DocSession:
     def set_paragraph_alignment(self, index: int, alignment: Optional[str]) -> Dict[str, Any]:
         doc = self.require_document()
         p = doc.paragraphs[index]
-        old = getattr(p.alignment, "name", None) if p.alignment is not None else None
+        old = safe_paragraph_alignment_name(p)
         p.alignment = para_alignment_from_name(alignment)
         self.dirty = True
-        return {"index": index, "old_alignment": old, "new_alignment": getattr(p.alignment, "name", None) if p.alignment is not None else None}
+        return {"index": index, "old_alignment": old, "new_alignment": safe_paragraph_alignment_name(p)}
 
     def set_paragraph_spacing(self, index: int, *, space_before=None, space_after=None, unit="pt") -> Dict[str, Any]:
         doc = self.require_document()
